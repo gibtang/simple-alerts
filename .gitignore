@@ -15,6 +15,3 @@ packages/*/dist/
 .open-next/
 .wrangler/
 worker-bundle/
-.open-next/
-.wrangler/
-worker-bundle/
