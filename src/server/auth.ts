@@ -1,11 +1,12 @@
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+
+export { constantTimeEqual };
 
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 
-import { getConfig, type Config } from './config';
-import { getDb } from './db';
+import { getConfig, loadConfig, type Config } from './config';
+import { getDb, type Db } from './db';
 
 /**
  * Authentication: scrypt password hashing, HMAC-backed persistent sessions
@@ -92,27 +93,27 @@ export interface CreatedSession {
 }
 
 /** Persist a session row and return the signed cookie value. */
-export function createSession(
-  db: DatabaseSync,
+export async function createSession(
+  db: Db,
   config: Config,
   username: string,
   now: number,
-): CreatedSession {
+): Promise<CreatedSession> {
   const tokenId = randomBytes(32).toString('hex');
   const expiresAt = now + SESSION_TTL_MS;
-  db.prepare(
+  await db.prepare(
     'INSERT INTO sessions (token_id, username, fingerprint, created_at, expires_at) VALUES (?, ?, ?, ?, ?)',
   ).run(tokenId, username, credentialFingerprint(config), now, expiresAt);
   return { tokenId, cookieValue: `${tokenId}.${signTokenId(config.server.sessionSecret, tokenId)}`, expiresAt };
 }
 
 /** Verify a cookie value against HMAC, DB row, expiry and current credentials. */
-export function resolveSession(
-  db: DatabaseSync,
+export async function resolveSession(
+  db: Db,
   config: Config,
   cookieValue: string | undefined,
   now: number,
-): { username: string } | null {
+): Promise<{ username: string } | null> {
   if (cookieValue === undefined) return null;
   const dot = cookieValue.indexOf('.');
   if (dot <= 0) return null;
@@ -122,12 +123,12 @@ export function resolveSession(
   const expected = signTokenId(config.server.sessionSecret, tokenId);
   if (!timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(expected, 'hex'))) return null;
 
-  const row = db
+  const row = (await db
     .prepare('SELECT username, fingerprint, expires_at FROM sessions WHERE token_id = ?')
-    .get(tokenId) as { username: string; fingerprint: string; expires_at: number | bigint } | undefined;
+    .get(tokenId)) as { username: string; fingerprint: string; expires_at: number | bigint } | undefined;
   if (row === undefined) return null;
   if (Number(row.expires_at) <= now) {
-    db.prepare('DELETE FROM sessions WHERE token_id = ?').run(tokenId);
+    await db.prepare('DELETE FROM sessions WHERE token_id = ?').run(tokenId);
     return null;
   }
   if (row.username !== config.auth.username) return null;
@@ -136,11 +137,11 @@ export function resolveSession(
 }
 
 /** Destroy a session by signed cookie value. */
-export function destroySession(
-  db: DatabaseSync,
+export async function destroySession(
+  db: Db,
   config: Config,
   cookieValue: string | undefined,
-): void {
+): Promise<void> {
   if (cookieValue === undefined) return;
   const dot = cookieValue.indexOf('.');
   if (dot <= 0) return;
@@ -151,7 +152,7 @@ export function destroySession(
   if (!timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(expected, 'hex'))) {
     return;
   }
-  db.prepare('DELETE FROM sessions WHERE token_id = ?').run(tokenId);
+  await db.prepare('DELETE FROM sessions WHERE token_id = ?').run(tokenId);
 }
 
 export interface LoginThrottleStatus {
@@ -159,42 +160,42 @@ export interface LoginThrottleStatus {
 }
 
 /** Persistent per-username failure window; no forwarded-IP trust. */
-export function loginThrottleStatus(
-  db: DatabaseSync,
+export async function loginThrottleStatus(
+  db: Db,
   username: string,
   now: number,
-): LoginThrottleStatus {
-  const row = db
+): Promise<LoginThrottleStatus> {
+  const row = (await db
     .prepare('SELECT failures, window_start FROM login_throttle WHERE username = ?')
-    .get(username) as { failures: number | bigint; window_start: number | bigint } | undefined;
+    .get(username)) as { failures: number | bigint; window_start: number | bigint } | undefined;
   if (row === undefined) return { allowed: true };
   if (now - Number(row.window_start) >= LOGIN_WINDOW_MS) return { allowed: true };
   return { allowed: Number(row.failures) < LOGIN_MAX_FAILURES };
 }
 
-export function recordLoginFailure(
-  db: DatabaseSync,
+export async function recordLoginFailure(
+  db: Db,
   username: string,
   now: number,
-): void {
-  const row = db
+): Promise<void> {
+  const row = (await db
     .prepare('SELECT failures, window_start FROM login_throttle WHERE username = ?')
-    .get(username) as { failures: number | bigint; window_start: number | bigint } | undefined;
+    .get(username)) as { failures: number | bigint; window_start: number | bigint } | undefined;
   const expired = row === undefined || now - Number(row.window_start) >= LOGIN_WINDOW_MS;
   if (expired) {
-    db.prepare(
+    await db.prepare(
       `INSERT INTO login_throttle (username, failures, window_start, last_failure) VALUES (?, 1, ?, ?)
        ON CONFLICT(username) DO UPDATE SET failures = 1, window_start = excluded.window_start, last_failure = excluded.last_failure`,
     ).run(username, now, now);
   } else {
-    db.prepare(
+    await db.prepare(
       'UPDATE login_throttle SET failures = failures + 1, last_failure = ? WHERE username = ?',
     ).run(now, username);
   }
 }
 
-export function clearLoginFailures(db: DatabaseSync, username: string): void {
-  db.prepare('DELETE FROM login_throttle WHERE username = ?').run(username);
+export async function clearLoginFailures(db: Db, username: string): Promise<void> {
+  await db.prepare('DELETE FROM login_throttle WHERE username = ?').run(username);
 }
 
 /** Credential field caps enforced before any KDF work. */
@@ -215,14 +216,14 @@ export interface LoginCredentials {
  * rotating the submitted username cannot open a fresh 5-per-15-minute budget.
  * The password KDF runs only when the username matches.
  */
-export function authenticateLogin(
-  db: DatabaseSync,
+export async function authenticateLogin(
+  db: Db,
   config: Config,
   credentials: LoginCredentials,
   now: number,
-): LoginAttemptResult {
+): Promise<LoginAttemptResult> {
   const operator = config.auth.username;
-  if (!loginThrottleStatus(db, operator, now).allowed) return 'rate';
+  if (!(await loginThrottleStatus(db, operator, now)).allowed) return 'rate';
 
   const oversized =
     credentials.username.length > LOGIN_USERNAME_MAX || credentials.password.length > LOGIN_PASSWORD_MAX;
@@ -237,16 +238,16 @@ export function authenticateLogin(
     verifyPassword(credentials.password, config.auth.passwordHash);
 
   if (usernameOk && passwordOk) {
-    clearLoginFailures(db, operator);
+    await clearLoginFailures(db, operator);
     return 'success';
   }
-  recordLoginFailure(db, operator, now);
+  await recordLoginFailure(db, operator, now);
   return 'invalid';
 }
 
 /** Delete throttle rows whose window can no longer deny anyone. */
-export function cleanupLoginThrottles(db: DatabaseSync, now: number): void {
-  db.prepare('DELETE FROM login_throttle WHERE window_start < ?').run(now - LOGIN_WINDOW_MS);
+export async function cleanupLoginThrottles(db: Db, now: number): Promise<void> {
+  await db.prepare('DELETE FROM login_throttle WHERE window_start < ?').run(now - LOGIN_WINDOW_MS);
 }
 
 /** Same-origin check for authenticated dashboard form mutations. */
@@ -287,7 +288,7 @@ export async function getSession(): Promise<{ username: string } | null> {
   const store = await cookies();
   const raw = store.get(SESSION_COOKIE_NAME)?.value;
   if (raw === undefined) return null;
-  return resolveSession(getDb(), getConfig(), raw, Date.now());
+  return resolveSession(await getDb(), await loadConfig(), raw, Date.now());
 }
 
 /** Current session or redirect to /login. */

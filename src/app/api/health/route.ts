@@ -14,10 +14,10 @@ export async function GET(): Promise<Response> {
   let database: 'ok' | 'error' = 'error';
   let lastHeartbeat: number | null = null;
   try {
-    const db = getDb();
-    db.prepare('SELECT 1').get();
+    const db = await getDb();
+    await db.prepare('SELECT 1').get();
     database = 'ok';
-    lastHeartbeat = readHeartbeat(db);
+    lastHeartbeat = await readHeartbeat(db);
   } catch {
     database = 'error';
   }

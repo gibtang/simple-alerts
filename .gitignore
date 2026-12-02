@@ -12,3 +12,6 @@ coverage/
 packages/*/dist/
 *.tgz
 .DS_Store
+.open-next/
+.wrangler/
+worker-bundle/

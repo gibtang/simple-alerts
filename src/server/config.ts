@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 
+import { isWorkersRuntime, getWorkersEnv } from './runtime';
+
 /**
  * Strict YAML configuration for Simple Alerts.
  *
@@ -235,6 +237,58 @@ export function parseConfig(document: unknown, env: Record<string, string | unde
 }
 
 let cachedConfig: Config | null = null;
+
+const globalStore = globalThis as unknown as { __saWorkersConfig?: Config };
+
+interface KVBinding {
+  get(key: string): Promise<string | null>;
+}
+
+/**
+ * Load configuration once per isolate. On Workers the YAML document comes
+ * from the KV binding ALERTS_CONFIG (key alerts.yaml); ${VAR} references
+ * resolve from process.env, which nodejs_compat populates from bindings and
+ * secrets. Local dev/test keeps the file-based getConfig() unchanged.
+ */
+export async function loadConfig(): Promise<Config> {
+  if (globalStore.__saWorkersConfig !== undefined) return globalStore.__saWorkersConfig;
+  const cached = cachedConfig;
+  if (cached !== null && !isWorkersRuntime()) return cached;
+
+  let raw: string;
+  if (isWorkersRuntime()) {
+    const kv = getWorkersEnv().ALERTS_CONFIG as KVBinding | undefined;
+    if (kv === undefined) {
+      throw new Error('KV binding ALERTS_CONFIG is not configured for this environment');
+    }
+    const value = await kv.get('alerts.yaml');
+    if (value === null) {
+      throw new Error('ALERTS config key alerts.yaml not found in KV binding ALERTS_CONFIG');
+    }
+    raw = value;
+  } else {
+    const path = process.env.ALERTS_CONFIG || './alerts.yaml';
+    try {
+      raw = readFileSync(path, 'utf8');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? 'unknown';
+      throw new Error(`ALERTS config not readable at ${path} (${code})`);
+    }
+  }
+
+  let document: unknown;
+  try {
+    document = parseYaml(raw);
+  } catch (error) {
+    throw new Error(
+      `ALERTS config is not valid YAML: ${error instanceof Error ? error.message : 'parse error'}`,
+    );
+  }
+  const config = parseConfig(document, process.env);
+  globalStore.__saWorkersConfig = config;
+  cachedConfig = config;
+  return config;
+}
 
 /** Load configuration once per process. Throws on invalid/missing config. */
 export function getConfig(): Config {

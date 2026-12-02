@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from './db';
 
 import { authenticateProject, consumeIngestSlot, ingestReport, INGEST_MAX_PER_WINDOW, redactReport, ReportValidationError, validateReport, type IngestReport } from './ingest';
 import { createTestDb, makeTestConfig, TEST_BOT_TOKEN, TEST_PROJECT_KEY, type TestDb } from './test-support';
@@ -22,8 +22,8 @@ function sampleReport(overrides: Partial<IngestReport> = {}): IngestReport {
   };
 }
 
-function groupRow(db: DatabaseSync, groupId: number): { count: number; name: string; message: string } {
-  const row = db.prepare('SELECT count, name, message FROM groups WHERE id = ?').get(groupId) as {
+async function groupRow(db: Db, groupId: number): Promise<{ count: number; name: string; message: string }> {
+  const row = (await db.prepare('SELECT count, name, message FROM groups WHERE id = ?').get(groupId)) as {
     count: number;
     name: string;
     message: string;
@@ -31,39 +31,39 @@ function groupRow(db: DatabaseSync, groupId: number): { count: number; name: str
   return row;
 }
 
-test('ingest creates group and occurrence, then coalesces identical reports', () => {
+test('ingest creates group and occurrence, then coalesces identical reports', async () => {
   const testDb: TestDb = createTestDb();
   try {
     const config = makeTestConfig({ databasePath: testDb.dir });
-    const first = ingestReport(testDb.db, config, config.projects[0]!, sampleReport(), 1000);
-    const second = ingestReport(testDb.db, config, config.projects[0]!, sampleReport(), 2000);
+    const first = await ingestReport(testDb.db, config, config.projects[0]!, sampleReport(), 1000);
+    const second = await ingestReport(testDb.db, config, config.projects[0]!, sampleReport(), 2000);
     assert.equal(second.groupId, first.groupId);
     assert.notEqual(second.id, first.id);
-    const group = groupRow(testDb.db, first.groupId);
+    const group = await groupRow(testDb.db, first.groupId);
     assert.equal(group.count, 2);
-    const occurrences = testDb.db.prepare('SELECT COUNT(*) AS c FROM occurrences').get() as { c: number };
+    const occurrences = (await testDb.db.prepare('SELECT COUNT(*) AS c FROM occurrences').get()) as { c: number };
     assert.equal(occurrences.c, 2);
     // One immediate first notification.
-    const deliveries = testDb.db.prepare('SELECT COUNT(*) AS c FROM deliveries').get() as { c: number };
+    const deliveries = (await testDb.db.prepare('SELECT COUNT(*) AS c FROM deliveries').get()) as { c: number };
     assert.equal(deliveries.c, 1);
   } finally {
     testDb.cleanup();
   }
 });
 
-test('stack normalization groups frames differing only by line/column', () => {
+test('stack normalization groups frames differing only by line/column', async () => {
   const testDb = createTestDb();
   try {
     const config = makeTestConfig({ databasePath: testDb.dir });
     const project = config.projects[0]!;
-    const a = ingestReport(testDb.db, config, project, sampleReport({
+    const a = await ingestReport(testDb.db, config, project, sampleReport({
       stack: 'Error: boom\n    at doWork (/app/server.js:10:15)\n    at main (/app/server.js:99:1)',
     }), 1000);
-    const b = ingestReport(testDb.db, config, project, sampleReport({
+    const b = await ingestReport(testDb.db, config, project, sampleReport({
       stack: 'Error: boom\n    at doWork (/app/server.js:41:7)\n    at main (/app/server.js:120:2)',
     }), 2000);
     assert.equal(b.groupId, a.groupId);
-    const c = ingestReport(testDb.db, config, project, sampleReport({
+    const c = await ingestReport(testDb.db, config, project, sampleReport({
       stack: 'Error: boom\n    at other (/app/other.js:1:1)',
     }), 3000);
     assert.notEqual(c.groupId, a.groupId);
@@ -72,32 +72,32 @@ test('stack normalization groups frames differing only by line/column', () => {
   }
 });
 
-test('browser and server reports with identical text stay separate groups', () => {
+test('browser and server reports with identical text stay separate groups', async () => {
   const testDb = createTestDb();
   try {
     const config = makeTestConfig({ databasePath: testDb.dir });
     const project = config.projects[0]!;
-    const serverGroup = ingestReport(testDb.db, config, project, sampleReport({ stack: undefined }), 1000);
-    const browserGroup = ingestReport(testDb.db, config, project, sampleReport({ source: 'browser', stack: undefined }), 2000);
+    const serverGroup = await ingestReport(testDb.db, config, project, sampleReport({ stack: undefined }), 1000);
+    const browserGroup = await ingestReport(testDb.db, config, project, sampleReport({ source: 'browser', stack: undefined }), 2000);
     assert.notEqual(serverGroup.groupId, browserGroup.groupId);
   } finally {
     testDb.cleanup();
   }
 });
 
-test('redaction runs before disk: sensitive keys, inline secrets, url queries', () => {
+test('redaction runs before disk: sensitive keys, inline secrets, url queries', async () => {
   const testDb = createTestDb();
   try {
     const config = makeTestConfig({ databasePath: testDb.dir });
     const project = config.projects[0]!;
-    const result = ingestReport(testDb.db, config, project, sampleReport({
+    const result = await ingestReport(testDb.db, config, project, sampleReport({
       message: `auth failed with ${TEST_BOT_TOKEN} and Bearer sk-live-abcdefghijklmnopqrst`,
       stack: 'Error\n    at fetch (https://api.example.com/v1/send?token=abc&user=x:1:1)',
       url: 'https://app.example.com/checkout?secret=zzz#step2',
       metadata: { password: 'hunter2', api_key: 'AKIAIOSFODNN7EXAMPLE', note: 'keep me', nested: { sessionCookie: 'sid=123' } },
     }), 1000);
 
-    const occurrence = testDb.db.prepare('SELECT url, metadata, stack FROM occurrences WHERE id = ?').get(result.id) as {
+    const occurrence = (await testDb.db.prepare('SELECT url, metadata, stack FROM occurrences WHERE id = ?').get(result.id)) as {
       url: string;
       metadata: string;
       stack: string;
@@ -111,7 +111,7 @@ test('redaction runs before disk: sensitive keys, inline secrets, url queries', 
     assert.equal(nested.sessionCookie, '[redacted]');
     assert.ok(!occurrence.stack.includes('token=abc'));
 
-    const group = testDb.db.prepare('SELECT message FROM groups WHERE id = ?').get(result.groupId) as { message: string };
+    const group = (await testDb.db.prepare('SELECT message FROM groups WHERE id = ?').get(result.groupId)) as { message: string };
     assert.ok(!group.message.includes(TEST_BOT_TOKEN), 'bot token must never reach disk');
     assert.ok(group.message.includes('[redacted]'));
     assert.ok(!group.message.includes('Bearer '));
@@ -120,7 +120,7 @@ test('redaction runs before disk: sensitive keys, inline secrets, url queries', 
   }
 });
 
-test('validateReport rejects malformed payloads', () => {
+test('validateReport rejects malformed payloads', async () => {
   assert.throws(() => validateReport({ name: '', message: 'y', source: 'browser' }), ReportValidationError);
   assert.throws(() => validateReport({ name: 'x', message: 'y', source: 'client' }), ReportValidationError);
   assert.throws(() => validateReport({ name: 'x', message: 'y', source: 'browser', metadata: 5 }), ReportValidationError);
@@ -131,7 +131,7 @@ test('validateReport rejects malformed payloads', () => {
   assert.equal(unicode.name, '💥 Boom');
 });
 
-test('authenticateProject accepts only exact configured bearer keys', () => {
+test('authenticateProject accepts only exact configured bearer keys', async () => {
   const config = makeTestConfig();
   assert.equal(authenticateProject(config, requestWithKey(TEST_PROJECT_KEY))?.id, 'demo');
   assert.equal(authenticateProject(config, requestWithKey('k'.repeat(39))), null);
@@ -141,24 +141,24 @@ test('authenticateProject accepts only exact configured bearer keys', () => {
   assert.equal(authenticateProject(config, noHeader), null);
 });
 
-test('ingest rate limit consumes a persistent fixed window', () => {
+test('ingest rate limit consumes a persistent fixed window', async () => {
   const testDb = createTestDb();
   try {
     const db = testDb.db;
     for (let i = 0; i < INGEST_MAX_PER_WINDOW; i++) {
-      assert.equal(consumeIngestSlot(db, 'demo', 1000), true);
+      assert.equal(await consumeIngestSlot(db, 'demo', 1000), true);
     }
-    assert.equal(consumeIngestSlot(db, 'demo', 2000), false);
+    assert.equal(await consumeIngestSlot(db, 'demo', 2000), false);
     // Other projects are unaffected.
-    assert.equal(consumeIngestSlot(db, 'other', 2000), true);
+    assert.equal(await consumeIngestSlot(db, 'other', 2000), true);
     // A new window resets the counter.
-    assert.equal(consumeIngestSlot(db, 'demo', 1000 + 60_000), true);
+    assert.equal(await consumeIngestSlot(db, 'demo', 1000 + 60_000), true);
   } finally {
     testDb.cleanup();
   }
 });
 
-test('redactReport bounds oversized fields with visible truncation', () => {
+test('redactReport bounds oversized fields with visible truncation', async () => {
   const config = makeTestConfig();
   const longMessage = 'x'.repeat(20_000);
   const redacted = redactReport(
@@ -176,7 +176,7 @@ test('redactReport bounds oversized fields with visible truncation', () => {
   assert.doesNotThrow(() => JSON.parse(redacted.metadataJson));
 });
 
-test('forbidden request/response containers are dropped at any depth', () => {
+test('forbidden request/response containers are dropped at any depth', async () => {
   const config = makeTestConfig();
   const redacted = redactReport(
     {
@@ -203,18 +203,18 @@ test('forbidden request/response containers are dropped at any depth', () => {
   assert.ok(!redacted.metadataJson.includes('Bearer x'));
 });
 
-test('bot token never survives neutral metadata strings or URL paths', () => {
+test('bot token never survives neutral metadata strings or URL paths', async () => {
   const testDb = createTestDb();
   try {
     const config = makeTestConfig({ databasePath: testDb.dir });
     const project = config.projects[0]!;
     const token = config.telegram.botToken;
-    const result = ingestReport(testDb.db, config, project, sampleReport({
+    const result = await ingestReport(testDb.db, config, project, sampleReport({
       url: `https://api.telegram.org/bot${token}/sendMessage`,
       metadata: { note: `failed calling https://api.telegram.org/bot${token}/sendMessage`, count: 3 },
     }), 1000);
 
-    const occurrence = testDb.db.prepare('SELECT url, metadata FROM occurrences WHERE id = ?').get(result.id) as {
+    const occurrence = (await testDb.db.prepare('SELECT url, metadata FROM occurrences WHERE id = ?').get(result.id)) as {
       url: string;
       metadata: string;
     };
@@ -225,7 +225,7 @@ test('bot token never survives neutral metadata strings or URL paths', () => {
     assert.equal((metadata.note as string).includes(token), false);
     assert.equal(metadata.count, 3);
 
-    const delivery = testDb.db.prepare('SELECT text FROM deliveries WHERE group_id = ?').get(result.groupId) as {
+    const delivery = (await testDb.db.prepare('SELECT text FROM deliveries WHERE group_id = ?').get(result.groupId)) as {
       text: string;
     };
     assert.ok(!delivery.text.includes(token));
@@ -234,7 +234,7 @@ test('bot token never survives neutral metadata strings or URL paths', () => {
   }
 });
 
-test('oversized Unicode metadata stays valid bounded JSON', () => {
+test('oversized Unicode metadata stays valid bounded JSON', async () => {
   const config = makeTestConfig();
   const emojiBlob = '🚨🎉💥'.repeat(12_000); // ~108k chars, multi-unit surrogates
   const redacted = redactReport(

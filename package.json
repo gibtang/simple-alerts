@@ -18,7 +18,11 @@
     "worker": "tsx src/server/worker.ts",
     "password": "node scripts/password.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test --test-concurrency=2 src/server/*.test.ts packages/nextjs/test/*.test.ts"
+    "test": "tsx --test --test-concurrency=2 src/server/*.test.ts packages/nextjs/test/*.test.ts",
+    "build:cf": "opennextjs-cloudflare build",
+    "preview:cf": "opennextjs-cloudflare build && opennextjs-cloudflare preview",
+    "deploy:dashboard": "opennextjs-cloudflare build && opennextjs-cloudflare deploy",
+    "deploy:worker": "wrangler deploy --config infra/cf-worker/wrangler.jsonc"
   },
   "dependencies": {
     "dotenv": "^17.2.3",

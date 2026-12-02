@@ -1,7 +1,5 @@
-import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
-
 import type { Config } from './config';
-import { num, tx } from './db';
+import { num, type Db } from './db';
 import { cleanupLoginThrottles } from './auth';
 import { sendTelegramMessage, type TelegramOutcome } from './telegram';
 import { truncate } from './redact';
@@ -46,7 +44,7 @@ export interface DeliveryRow {
   lastError: string | null;
 }
 
-interface DeliveryRowRaw extends Record<string, SQLOutputValue> {
+interface DeliveryRowRaw extends Record<string, unknown> {
   id: number | bigint;
   group_id: number | bigint | null;
   project_id: string;
@@ -90,55 +88,55 @@ const DELIVERY_COLUMNS =
   'id, group_id, project_id, project_name, kind, text, status, attempts, failures, count, created_at, retry_started_at, next_attempt_at, last_attempt_at, lease_expires_at, last_error';
 
 export interface WorkerDeps {
-  db: DatabaseSync;
+  db: Db;
   config: Config;
   fetchImpl?: typeof fetch;
   now?: () => number;
   maxPerTick?: number;
 }
 
-export function readHeartbeat(db: DatabaseSync): number | null {
-  const row = db.prepare('SELECT at FROM heartbeat WHERE id = 1').get() as
+export async function readHeartbeat(db: Db): Promise<number | null> {
+  const row = await db.prepare('SELECT at FROM heartbeat WHERE id = 1').get() as
     | { at: number | bigint }
     | undefined;
   if (row === undefined || Number(row.at) === 0) return null;
   return Number(row.at);
 }
 
-export function beat(db: DatabaseSync, now: number): void {
-  db.prepare('UPDATE heartbeat SET at = ? WHERE id = 1').run(now);
+export async function beat(db: Db, now: number): Promise<void> {
+  await db.prepare('UPDATE heartbeat SET at = ? WHERE id = 1').run(now);
 }
 
-function readMarker(db: DatabaseSync, id: number): number {
-  const row = db.prepare('SELECT at FROM heartbeat WHERE id = ?').get(id) as
+async function readMarker(db: Db, id: number): Promise<number> {
+  const row = await db.prepare('SELECT at FROM heartbeat WHERE id = ?').get(id) as
     | { at: number | bigint }
     | undefined;
   return row === undefined ? 0 : Number(row.at);
 }
 
 /** Wall-clock marker for the last retention/cleanup sweep (worker only). */
-export function readLastMaintenance(db: DatabaseSync): number {
+export function readLastMaintenance(db: Db): Promise<number> {
   return readMarker(db, 2);
 }
 
-export function markMaintenance(db: DatabaseSync, now: number): void {
-  db.prepare('UPDATE heartbeat SET at = ? WHERE id = 2').run(now);
+export async function markMaintenance(db: Db, now: number): Promise<void> {
+  await db.prepare('UPDATE heartbeat SET at = ? WHERE id = 2').run(now);
 }
 
 /** Enqueue a test delivery for a configured project; returns the delivery id. */
-export function enqueueTestDelivery(
-  db: DatabaseSync,
+export async function enqueueTestDelivery(
+  db: Db,
   config: Config,
   projectId: string,
   now: number,
-): number {
+): Promise<number> {
   const project = config.projects.find((candidate) => candidate.id === projectId);
   if (project === undefined) throw new Error(`unknown project: ${projectId}`);
   const text = [
     `✅ Simple Alerts test notification`,
     `Project ${project.name}: the Telegram delivery pipeline works.`,
   ].join('\n');
-  const inserted = db
+  const inserted = await db
     .prepare(
       `INSERT INTO deliveries (group_id, project_id, project_name, kind, text, status, attempts, failures, count, created_at, next_attempt_at)
        VALUES (NULL, ?, ?, 'test', ?, 'pending', 0, 0, 0, ?, ?)`,
@@ -150,13 +148,13 @@ export function enqueueTestDelivery(
 export type RetryResult = 'retried' | 'not-found' | 'not-failed';
 
 /** Manual retry: FAILED deliveries only; resets the 24h window and backoff. */
-export function retryDelivery(db: DatabaseSync, deliveryId: number, now: number): RetryResult {
-  const row = db.prepare('SELECT status FROM deliveries WHERE id = ?').get(deliveryId) as
+export async function retryDelivery(db: Db, deliveryId: number, now: number): Promise<RetryResult> {
+  const row = await db.prepare('SELECT status FROM deliveries WHERE id = ?').get(deliveryId) as
     | { status: string }
     | undefined;
   if (row === undefined) return 'not-found';
   if (row.status !== 'failed') return 'not-failed';
-  const updated = db
+  const updated = await db
     .prepare(
       `UPDATE deliveries
        SET status = 'pending', next_attempt_at = ?, retry_started_at = ?, failures = 0, lease_expires_at = NULL, last_error = NULL
@@ -167,8 +165,8 @@ export function retryDelivery(db: DatabaseSync, deliveryId: number, now: number)
 }
 
 /** Requeue deliveries whose claim lease expired (crashed worker recovery). */
-export function recoverStaleLeases(db: DatabaseSync, now: number): number {
-  const updated = db
+export async function recoverStaleLeases(db: Db, now: number): Promise<number> {
+  const updated = await db
     .prepare(
       `UPDATE deliveries
        SET status = 'pending', next_attempt_at = ?, lease_expires_at = NULL
@@ -179,9 +177,9 @@ export function recoverStaleLeases(db: DatabaseSync, now: number): number {
 }
 
 /** Hard-fail deliveries whose 24h retry window elapsed without success. */
-export function expireStaleDeliveries(db: DatabaseSync, config: Config, now: number): number {
+export async function expireStaleDeliveries(db: Db, config: Config, now: number): Promise<number> {
   const windowMs = config.alerts.retryWindowHours * 60 * 60 * 1000;
-  const updated = db
+  const updated = await db
     .prepare(
       `UPDATE deliveries
        SET status = 'failed', last_error = 'expired: retry window elapsed', next_attempt_at = NULL, lease_expires_at = NULL
@@ -192,38 +190,32 @@ export function expireStaleDeliveries(db: DatabaseSync, config: Config, now: num
 }
 
 /**
- * Atomically claim the next due delivery inside BEGIN IMMEDIATE, moving it to
- * 'sending' with a lease. Returns the full row or null when nothing is due.
+ * Atomically claim the next due delivery, moving it to 'sending' with a
+ * lease, and return the full row or null when nothing is due. The claim is
+ * a single conditional UPDATE ... RETURNING, so it stays race-free on both
+ * node:sqlite and D1 without an interactive transaction (D1 has none).
  */
-export function claimNextDelivery(
-  db: DatabaseSync,
+export async function claimNextDelivery(
+  db: Db,
   config: Config,
   now: number,
-): DeliveryRow | null {
+): Promise<DeliveryRow | null> {
   const windowMs = config.alerts.retryWindowHours * 60 * 60 * 1000;
-  return tx(db, () => {
-    const candidate = db
-      .prepare(
-        `SELECT id FROM deliveries
+  const claimed = await db
+    .prepare(
+      `UPDATE deliveries SET status = 'sending', lease_expires_at = ?
+       WHERE id = (
+         SELECT id FROM deliveries
          WHERE status = 'pending'
            AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?
            AND COALESCE(retry_started_at, created_at) + ? > ?
-         ORDER BY next_attempt_at ASC, id ASC LIMIT 1`,
-      )
-      .get(now, windowMs, now) as { id: number | bigint } | undefined;
-    if (candidate === undefined) return null;
-    const claimed = db
-      .prepare(
-        `UPDATE deliveries SET status = 'sending', lease_expires_at = ?
-         WHERE id = ? AND status = 'pending'`,
-      )
-      .run(now + LEASE_MS, num(candidate.id));
-    if (num(claimed.changes) !== 1) return null;
-    const row = db
-      .prepare(`SELECT ${DELIVERY_COLUMNS} FROM deliveries WHERE id = ?`)
-      .get(num(candidate.id)) as DeliveryRowRaw;
-    return mapDeliveryRow(row);
-  });
+         ORDER BY next_attempt_at ASC, id ASC LIMIT 1
+       ) AND status = 'pending'
+       RETURNING ${DELIVERY_COLUMNS}`,
+    )
+    .get(now + LEASE_MS, now, windowMs, now) as DeliveryRowRaw | undefined;
+  if (claimed === undefined) return null;
+  return mapDeliveryRow(claimed);
 }
 
 function iso(ms: number | null): string | null {
@@ -231,13 +223,15 @@ function iso(ms: number | null): string | null {
 }
 
 /** Compose the final Telegram text from the delivery snapshot and live group. */
-export function composeDeliveryText(db: DatabaseSync, row: DeliveryRow): string {
+export async function composeDeliveryText(db: Db, row: DeliveryRow): Promise<string> {
   const group =
     row.groupId === null
       ? undefined
-      : (db
+      : (await db
           .prepare('SELECT first_seen, last_seen FROM groups WHERE id = ?')
-          .get(row.groupId) as { first_seen: number | bigint; last_seen: number | bigint } | undefined);
+          .get(row.groupId)) as
+        | { first_seen: number | bigint; last_seen: number | bigint }
+        | undefined;
   const lines: string[] = [row.text, '', `Project: ${row.projectName}`];
   if (row.kind === 'alert') {
     lines.push(`Occurrences: ${row.count}`);
@@ -255,14 +249,14 @@ function backoffDelayMs(failures: number): number {
   return Math.min(RETRY_BACKOFF_BASE_MS * 2 ** Math.max(0, failures - 1), RETRY_BACKOFF_MAX_MS);
 }
 
-function recordAttempt(
-  db: DatabaseSync,
+async function recordAttempt(
+  db: Db,
   deliveryId: number,
   now: number,
   status: string,
   error: string | null,
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.prepare(
     'INSERT INTO delivery_attempts (delivery_id, at, status, error) VALUES (?, ?, ?, ?)',
   ).run(deliveryId, now, status, error);
 }
@@ -277,26 +271,26 @@ export async function processDelivery(row: DeliveryRow, deps: WorkerDeps): Promi
   const now = deps.now ?? Date.now;
   const project = config.projects.find((candidate) => candidate.id === row.projectId);
   if (project === undefined) {
-    failDelivery(db, row, now(), 'failed: project removed from configuration');
+    await failDelivery(db, row, now(), 'failed: project removed from configuration');
     return;
   }
 
   const outcome = await sendTelegramMessage({
     botToken: config.telegram.botToken,
     chatId: project.chatId,
-    text: composeDeliveryText(db, row),
+    text: await composeDeliveryText(db, row),
     fetchImpl: deps.fetchImpl ?? fetch,
   });
   const at = now();
-  tx(db, () => {
+  await db.transaction(async () => {
     if (outcome.class === 'sent') {
-      db.prepare(
+      await db.prepare(
         `UPDATE deliveries
          SET status = 'sent', attempts = attempts + 1, failures = 0, last_attempt_at = ?,
              next_attempt_at = NULL, lease_expires_at = NULL, last_error = NULL
          WHERE id = ?`,
       ).run(at, row.id);
-      recordAttempt(db, row.id, at, 'sent', null);
+      await recordAttempt(db, row.id, at, 'sent', null);
       return;
     }
 
@@ -308,24 +302,24 @@ export async function processDelivery(row: DeliveryRow, deps: WorkerDeps): Promi
     const error = expired && outcome.class !== 'permanent'
       ? 'expired: retry window elapsed'
       : outcome.error;
-    db.prepare(
+    await db.prepare(
       `UPDATE deliveries
        SET status = ?, attempts = attempts + 1, failures = ?, last_attempt_at = ?,
            next_attempt_at = ?, lease_expires_at = NULL, last_error = ?
        WHERE id = ?`,
     ).run(terminal ? 'failed' : 'pending', failures, at, terminal ? null : nextAttemptAt, error, row.id);
-    recordAttempt(db, row.id, at, outcome.class === 'rate' ? 'rate_limited' : 'failed', outcome.error);
+    await recordAttempt(db, row.id, at, outcome.class === 'rate' ? 'rate_limited' : 'failed', outcome.error);
   });
 }
 
-function failDelivery(db: DatabaseSync, row: DeliveryRow, now: number, error: string): void {
-  tx(db, () => {
-    db.prepare(
+async function failDelivery(db: Db, row: DeliveryRow, now: number, error: string): Promise<void> {
+  await db.transaction(async () => {
+    await db.prepare(
       `UPDATE deliveries
        SET status = 'failed', last_error = ?, next_attempt_at = NULL, lease_expires_at = NULL, last_attempt_at = ?
        WHERE id = ?`,
     ).run(error, now, row.id);
-    recordAttempt(db, row.id, now, 'failed', error);
+    await recordAttempt(db, row.id, now, 'failed', error);
   });
 }
 
@@ -338,15 +332,15 @@ export async function processDueDeliveries(deps: WorkerDeps): Promise<number> {
   const { db, config } = deps;
   const now = deps.now ?? Date.now;
   const max = deps.maxPerTick ?? CLAIM_BATCH_LIMIT;
-  recoverStaleLeases(db, now());
-  expireStaleDeliveries(db, config, now());
+  await recoverStaleLeases(db, now());
+  await expireStaleDeliveries(db, config, now());
   let processed = 0;
-  beat(db, now());
+  await beat(db, now());
   while (processed < max) {
-    const row = claimNextDelivery(db, config, now());
+    const row = await claimNextDelivery(db, config, now());
     if (row === null) break;
     await processDelivery(row, deps);
-    beat(db, now());
+    await beat(db, now());
     processed++;
   }
   return processed;
@@ -357,14 +351,14 @@ export async function processDueDeliveries(deps: WorkerDeps): Promise<number> {
  * occurrences, deliveries and attempt records; expired sessions and login
  * throttle windows. Runs on the worker; the dashboard never deletes.
  */
-export function runMaintenance(db: DatabaseSync, config: Config, now: number): void {
+export async function runMaintenance(db: Db, config: Config, now: number): Promise<void> {
   const retentionCutoff = now - config.retentionDays * 24 * 60 * 60 * 1000;
-  tx(db, () => {
-    db.prepare('DELETE FROM occurrences WHERE received_at < ?').run(retentionCutoff);
-    db.prepare('DELETE FROM delivery_attempts WHERE at < ?').run(retentionCutoff);
-    db.prepare('DELETE FROM deliveries WHERE created_at < ?').run(retentionCutoff);
-    db.prepare('DELETE FROM groups WHERE last_seen < ?').run(retentionCutoff);
-    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
-    cleanupLoginThrottles(db, now);
+  await db.transaction(async () => {
+    await db.prepare('DELETE FROM occurrences WHERE received_at < ?').run(retentionCutoff);
+    await db.prepare('DELETE FROM delivery_attempts WHERE at < ?').run(retentionCutoff);
+    await db.prepare('DELETE FROM deliveries WHERE created_at < ?').run(retentionCutoff);
+    await db.prepare('DELETE FROM groups WHERE last_seen < ?').run(retentionCutoff);
+    await db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
+    await cleanupLoginThrottles(db, now);
   });
 }

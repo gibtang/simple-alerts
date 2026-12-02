@@ -219,50 +219,39 @@ export function ingestReport(
   const repeatMs = config.alerts.repeatIntervalSeconds * 1000;
   const retryWindowMs = config.alerts.retryWindowHours * 3_600_000;
 
-  return tx(db, () => {
-    let groupId: number;
-    const existing = db
+  return db.transaction(async () => {
+    // Upsert keeps group creation idempotent even without an interactive
+    // transaction (D1 has none): racing reports converge on one group row.
+    const groupRow = await db
       .prepare(
-        `SELECT id FROM groups
-         WHERE project_id = ? AND source = ? AND name = ? AND message_key = ? AND stack_key = ?`,
+        `INSERT INTO groups (project_id, project_name, name, message, message_key, source, stack_key, count, first_seen, last_seen)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+         ON CONFLICT(project_id, source, name, message_key, stack_key)
+         DO UPDATE SET count = count + 1, last_seen = excluded.last_seen
+         RETURNING id`,
       )
-      .get(project.id, report.source, redacted.name, messageKey, redacted.stackKey) as
-      | { id: number | bigint }
-      | undefined;
-    if (existing !== undefined) {
-      groupId = Number(existing.id);
-      db.prepare('UPDATE groups SET count = count + 1, last_seen = ? WHERE id = ?').run(
+      .get(
+        project.id,
+        project.name,
+        redacted.name,
+        redacted.message,
+        messageKey,
+        report.source,
+        redacted.stackKey,
         now,
-        groupId,
-      );
-    } else {
-      const inserted = db
-        .prepare(
-          `INSERT INTO groups (project_id, project_name, name, message, message_key, source, stack_key, count, first_seen, last_seen)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-        )
-        .run(
-          project.id,
-          project.name,
-          redacted.name,
-          redacted.message,
-          messageKey,
-          report.source,
-          redacted.stackKey,
-          now,
-          now,
-        );
-      groupId = Number(inserted.lastInsertRowid);
-    }
+        now,
+      ) as { id: number | bigint } | undefined;
+    if (groupRow === undefined) throw new Error('group upsert returned no row');
+    const groupId = Number(groupRow.id);
 
-    const occurrence = db
+    const occurrence = await db
       .prepare(
         'INSERT INTO occurrences (group_id, received_at, stack, url, metadata) VALUES (?, ?, ?, ?, ?)',
       )
       .run(groupId, now, redacted.stack, redacted.url, redacted.metadataJson);
     const occurrenceId = Number(occurrence.lastInsertRowid);
 
-    const latest = db
+    const latest = await db
       .prepare(
         `SELECT status, last_attempt_at,
                 COALESCE(retry_started_at, created_at) AS effective_origin
@@ -280,14 +269,14 @@ export function ingestReport(
     // occurrence gets a fresh immediate delivery.
     if (latest !== undefined && Number(latest.effective_origin) + retryWindowMs > now) {
       if (latest.status === 'pending') {
-        const open = db
+        const open = await db
           .prepare(
             "SELECT id FROM deliveries WHERE group_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 1",
           )
           .get(groupId) as { id: number | bigint } | undefined;
         if (open !== undefined) {
           mergeInto = Number(open.id);
-          db.prepare('UPDATE deliveries SET count = count + 1 WHERE id = ?').run(mergeInto);
+          await db.prepare('UPDATE deliveries SET count = count + 1 WHERE id = ?').run(mergeInto);
         }
       } else if (latest.status === 'sending') {
         // Never merge into a claimed in-flight alert; schedule a follow-up.
@@ -305,7 +294,7 @@ export function ingestReport(
     }
 
     const baseText = buildAlertBaseText(redacted, report.source);
-    db.prepare(
+    await db.prepare(
       `INSERT INTO deliveries (group_id, project_id, project_name, kind, text, status, attempts, failures, count, created_at, next_attempt_at)
        VALUES (?, ?, ?, 'alert', ?, 'pending', 0, 0, 1, ?, ?)`,
     ).run(groupId, project.id, project.name, baseText, now, nextAttemptAt);

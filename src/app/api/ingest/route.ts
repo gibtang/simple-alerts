@@ -1,6 +1,6 @@
 import { authenticateProject, consumeIngestSlot, ingestReport, REPORT_MAX_BYTES, ReportValidationError, validateReport, type IngestReport } from '@/server/ingest';
 import { getDb } from '@/server/db';
-import { getConfig, type Config } from '@/server/config';
+import { loadConfig, type Config } from '@/server/config';
 import { jsonError } from '@/server/http';
 import { readBoundedBody, BodyTooLargeError, BodyTimeoutError, BodyUnreadableError } from '@/server/body';
 
@@ -22,7 +22,7 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: Request): Promise<Response> {
   let config: Config;
   try {
-    config = getConfig();
+    config = await loadConfig();
   } catch {
     return jsonError(500, 'server configuration invalid');
   }
@@ -30,9 +30,9 @@ export async function POST(req: Request): Promise<Response> {
   const project = authenticateProject(config, req);
   if (project === null) return jsonError(401, 'invalid project key');
 
-  const db = getDb();
+  const db = await getDb();
   const now = Date.now();
-  if (!consumeIngestSlot(db, project.id, now)) {
+  if (!(await consumeIngestSlot(db, project.id, now))) {
     return jsonError(429, 'ingest rate limit exceeded');
   }
 
@@ -61,6 +61,6 @@ export async function POST(req: Request): Promise<Response> {
     throw error;
   }
 
-  const result = ingestReport(db, config, project, report, now);
+  const result = await ingestReport(db, config, project, report, now);
   return Response.json({ id: result.id, groupId: result.groupId }, { status: 202 });
 }

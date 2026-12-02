@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "simple-alerts-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-05-05",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  // NOTE: CF cron triggers are broken account-wide for NEW triggers (post-Paid
+  // upgrade scheduler defect; probe worker silent 2026-11-30+). The VPS
+  // systemd curl pingers (simple-alerts-cf-tick.timer / -daily.timer) hitting
+  // GET /run?key=...&job=tick|maintenance are the live cadence path, mirroring
+  // dramasub PR #136. When CF fixes the scheduler this cron can coexist with
+  // the pingers safely (lease claims are single-statement and idempotent).
+  "triggers": { "crons": ["* * * * *"] },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "simple-alerts-db",
+      "database_id": "48241cc1-6f9c-4b44-9f10-04fac7753005"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "ALERTS_CONFIG",
+      "id": "564ca1f309494230accd6d4deb31d48c"
+    }
+  ]
+}

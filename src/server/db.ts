@@ -1,16 +1,24 @@
-import { mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { resolve } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 
-import { getConfig } from './config';
+import { loadConfig } from './config';
+import { createD1Adapter, type D1Binding } from './db-d1';
+import { isWorkersRuntime, getWorkersEnv } from './runtime';
 
 /**
- * SQLite storage (node:sqlite DatabaseSync, WAL) shared by the Next.js
- * server process and the separate worker process. All statements use
- * bound parameters. Schema is created idempotently on open.
+ * Storage seam shared by the Next.js server process and the worker.
+ *
+ * Local dev/test keeps node:sqlite (DatabaseSync, WAL) behind a thin async
+ * wrapper whose results are also readable synchronously, so existing
+ * synchronous call sites and tests keep working. On Cloudflare Workers the
+ * same interface is implemented by the D1 adapter (see db-d1.ts); D1 is
+ * async-only, so all production database access is await-based.
+ *
+ * Schema is created idempotently on open (local path only; D1 schema is
+ * applied by wrangler, recorded in infra/cf/d1-schema.sql).
  */
 
-const SCHEMA_SQL = `
+export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS groups (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id TEXT NOT NULL,
@@ -105,44 +113,125 @@ CREATE TABLE IF NOT EXISTS ingest_throttle (
 );
 `;
 
-/** Open (creating schema) a SQLite database at an explicit path. */
-export function openDb(databasePath: string): DatabaseSync {
-  mkdirSync(dirname(resolve(databasePath)), { recursive: true });
-  const db = new DatabaseSync(databasePath);
-  db.exec('PRAGMA journal_mode = WAL');
-  db.exec('PRAGMA synchronous = FULL');
-  db.exec('PRAGMA foreign_keys = ON');
-  db.exec('PRAGMA busy_timeout = 5000');
-  db.exec(SCHEMA_SQL);
-  return db;
+export interface DbRunResult {
+  changes: number | bigint;
+  lastInsertRowid: number | bigint;
 }
 
-let cachedDb: { path: string; db: DatabaseSync } | null = null;
-
-/** Per-process singleton connection to the configured database. */
-export function getDb(): DatabaseSync {
-  const path = resolve(getConfig().server.databasePath);
-  if (cachedDb !== null && cachedDb.path === path) return cachedDb.db;
-  const db = openDb(path);
-  cachedDb = { path, db };
-  return db;
+export interface DbStatement {
+  /** Awaitable result that also exposes changes/lastInsertRowid synchronously (local wrapper). */
+  run(...params: unknown[]): Promise<DbRunResult>;
+  get(...params: unknown[]): Promise<Record<string, unknown> | undefined>;
+  all(...params: unknown[]): Promise<Array<Record<string, unknown>>>;
 }
 
-/** Run fn inside a BEGIN IMMEDIATE transaction; rolls back on throw. */
-export function tx<T>(db: DatabaseSync, fn: () => T): T {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (error) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // connection already unwound the transaction
+export interface Db {
+  prepare(sql: string): DbStatement;
+  exec(sql: string): Promise<void>;
+  /**
+   * Run fn inside a transaction; rolls back on throw.
+   * Local: BEGIN IMMEDIATE. D1: statements run sequentially (D1 has no
+   * interactive transactions); write conflicts are impossible today because
+   * a single pinger drives the worker and D1 serializes writes per database.
+   */
+  transaction<T>(fn: () => Promise<T>): Promise<T>;
+  close?(): void;
+}
+
+/** Attach promise adoption to a synchronous result without breaking property access. */
+function thenable<T extends object>(value: T): T {
+  Object.defineProperty(value, 'then', {
+    value: (
+      resolve: (v: unknown) => unknown,
+      reject?: (e: unknown) => unknown,
+    ) => {
+      const copy = (
+        Array.isArray(value) ? [...value] : Object.assign({}, value)
+      ) as Record<string, unknown>;
+      delete copy.then;
+      return Promise.resolve(copy).then(resolve, reject);
+    },
+    writable: true,
+    configurable: true,
+  });
+  return value;
+}
+
+/** Async-shaped wrapper around a synchronous node:sqlite connection. */
+export function wrapSync(db: DatabaseSync): Db {
+  return {
+    prepare(sql: string) {
+      const stmt = db.prepare(sql);
+      return {
+        async run(...params: unknown[]) {
+          return thenable(stmt.run(...(params as never[])) as DbRunResult);
+        },
+        async get(...params: unknown[]) {
+          const row = stmt.get(...(params as never[])) as Record<string, unknown> | undefined;
+          return row === undefined ? undefined : thenable(row);
+        },
+        async all(...params: unknown[]) {
+          return thenable(
+            stmt.all(...(params as never[])) as Array<Record<string, unknown>>,
+          );
+        },
+      };
+    },
+    async exec(sql: string) {
+      db.exec(sql);
+    },
+    async transaction<T>(fn: () => Promise<T>): Promise<T> {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = await fn();
+        db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // connection already unwound the transaction
+        }
+        throw error;
+      }
+    },
+    close() {
+      db.close();
+    },
+  };
+}
+
+/** Back-compat: open (creating schema) a SQLite database at an explicit path. */
+export { openDb, openLocalDb } from './db-local';
+
+interface CachedDb {
+  key: string;
+  db: Db;
+}
+
+const globalStore = globalThis as unknown as { __saDb?: CachedDb; __saD1Db?: Db };
+
+/** Per-isolate singleton connection to the configured database. */
+export async function getDb(): Promise<Db> {
+  if (isWorkersRuntime()) {
+    if (globalStore.__saD1Db !== undefined) return globalStore.__saD1Db;
+    const binding = getWorkersEnv().DB as D1Binding | undefined;
+    if (binding === undefined) {
+      throw new Error('D1 binding DB is not configured for this environment');
     }
-    throw error;
+    const db = createD1Adapter(binding);
+    globalStore.__saD1Db = db;
+    return db;
   }
+  // Platform-specific module: db-local loads node:sqlite, which workerd
+  // does not provide, so it must stay out of Workers bundles.
+  const { openLocalDb } = await import('./db-local');
+  const path = resolve((await loadConfig()).server.databasePath);
+  const cached = globalStore.__saDb;
+  if (cached !== undefined && cached.key === path) return cached.db;
+  const db = openLocalDb(path);
+  globalStore.__saDb = { key: path, db };
+  return db;
 }
 
 /** Coerce a possible bigint SQLite integer to number. */

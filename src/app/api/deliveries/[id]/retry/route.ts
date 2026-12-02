@@ -1,5 +1,5 @@
 import { getDb } from '@/server/db';
-import { getConfig } from '@/server/config';
+import { loadConfig } from '@/server/config';
 import { retryDelivery } from '@/server/queue';
 import { getSession, originAllowed } from '@/server/auth';
 import { formRedirect, jsonError } from '@/server/http';
@@ -18,7 +18,7 @@ export async function POST(
   req: Request,
   context: { params: Promise<{ id: string }> },
 ): Promise<Response> {
-  const config = getConfig();
+  const config = await loadConfig();
   if (!originAllowed(req, config)) return jsonError(403, 'cross-origin form submission rejected');
   if ((await getSession()) === null) return jsonError(401, 'authentication required');
 
@@ -28,7 +28,7 @@ export async function POST(
     return jsonError(404, 'unknown delivery');
   }
 
-  const outcome = retryDelivery(getDb(), deliveryId, Date.now());
+  const outcome = await retryDelivery(await getDb(), deliveryId, Date.now());
   if (outcome === 'not-found') return jsonError(404, 'unknown delivery');
   if (outcome === 'not-failed') return formRedirect(config, '/?notice=retry-not-failed');
   return formRedirect(config, '/?notice=retry');
