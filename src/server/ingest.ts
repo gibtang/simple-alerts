@@ -3,8 +3,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 
 import type { Config, ProjectConfig } from './config';
-import { tx } from './db';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Db } from './db';
 import { maskInlineSecrets, normalizeStack, redactDeep, sanitizeUrl, truncate } from './redact';
 
 /**
@@ -81,20 +80,20 @@ export function authenticateProject(config: Config, req: Request): ProjectConfig
  * Persistent fixed-window per-project ingest rate limit. Consumes one slot
  * and reports whether the request is allowed.
  */
-export function consumeIngestSlot(db: DatabaseSync, projectId: string, now: number): boolean {
-  const row = db
+export async function consumeIngestSlot(db: Db, projectId: string, now: number): Promise<boolean> {
+  const row = (await db
     .prepare('SELECT count, window_start FROM ingest_throttle WHERE project_id = ?')
-    .get(projectId) as { count: number | bigint; window_start: number | bigint } | undefined;
+    .get(projectId)) as { count: number | bigint; window_start: number | bigint } | undefined;
   const expired = row === undefined || now - Number(row.window_start) >= INGEST_WINDOW_MS;
   if (expired) {
-    db.prepare(
+    await db.prepare(
       `INSERT INTO ingest_throttle (project_id, count, window_start) VALUES (?, 1, ?)
        ON CONFLICT(project_id) DO UPDATE SET count = 1, window_start = excluded.window_start`,
     ).run(projectId, now);
     return true;
   }
   const next = Number(row.count) + 1;
-  db.prepare('UPDATE ingest_throttle SET count = ? WHERE project_id = ?').run(next, projectId);
+  await db.prepare('UPDATE ingest_throttle SET count = ? WHERE project_id = ?').run(next, projectId);
   return next <= INGEST_MAX_PER_WINDOW;
 }
 
@@ -207,13 +206,13 @@ export interface IngestResult {
  *   scheduled at the interval boundary so repeats are never lost, survives
  *   restarts, and sends even if no further events arrive.
  */
-export function ingestReport(
-  db: DatabaseSync,
+export async function ingestReport(
+  db: Db,
   config: Config,
   project: ProjectConfig,
   report: IngestReport,
   now: number,
-): IngestResult {
+): Promise<IngestResult> {
   const redacted = redactReport(report, config.telegram.botToken);
   const messageKey = sha256Hex(redacted.message);
   const repeatMs = config.alerts.repeatIntervalSeconds * 1000;
