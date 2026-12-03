@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "simple-alerts",
+  "main": ".open-next/worker.js",
+  "compatibility_date": "2025-05-05",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+  "observability": { "enabled": true },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "simple-alerts-db",
+      "database_id": "48241cc1-6f9c-4b44-9f10-04fac7753005"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "ALERTS_CONFIG",
+      "id": "564ca1f309494230accd6d4deb31d48c"
+    }
+  ]
+}

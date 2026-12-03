@@ -1,7 +1,5 @@
-import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
-
 import { getDb, num } from './db';
-import { getConfig } from './config';
+import { loadConfig } from './config';
 import { readHeartbeat } from './queue';
 
 /**
@@ -76,7 +74,7 @@ export interface GroupDetail {
   deliveries: Delivery[];
 }
 
-interface GroupRowRaw extends Record<string, SQLOutputValue> {
+interface GroupRowRaw extends Record<string, unknown> {
   id: number | bigint;
   project_id: string;
   project_name: string;
@@ -104,7 +102,7 @@ function mapGroup(raw: GroupRowRaw): GroupSummary {
   };
 }
 
-interface DeliveryRowRaw extends Record<string, SQLOutputValue> {
+interface DeliveryRowRaw extends Record<string, unknown> {
   id: number | bigint;
   group_id: number | bigint | null;
   project_id: string;
@@ -137,9 +135,9 @@ function mapDelivery(raw: DeliveryRowRaw): Delivery {
 const DELIVERY_SELECT = `SELECT id, group_id, project_id, project_name, kind, status, attempts, created_at, next_attempt_at, last_error, count FROM deliveries`;
 
 /** Global dashboard overview, optionally filtered to one project. */
-export function getOverview(projectId?: string): Overview {
-  const config = getConfig();
-  const db: DatabaseSync = getDb();
+export async function getOverview(projectId?: string): Promise<Overview> {
+  const config = await loadConfig();
+  const db = await getDb();
   // Unknown filter values degrade to the unfiltered view; the projects list
   // always covers every configured project for navigation.
   const normalized =
@@ -149,29 +147,29 @@ export function getOverview(projectId?: string): Overview {
   const filter = normalized !== undefined;
   const bindProject: string[] = normalized !== undefined ? [normalized] : [];
 
-  const groupStats = db
+  const groupStats = (await db
     .prepare(
       'SELECT project_id, COUNT(*) AS groups, COALESCE(SUM(count), 0) AS occurrences FROM groups GROUP BY project_id',
     )
-    .all() as Array<{ project_id: string; groups: number | bigint; occurrences: number | bigint }>;
-  const failedStats = db
+    .all()) as Array<{ project_id: string; groups: number | bigint; occurrences: number | bigint }>;
+  const failedStats = (await db
     .prepare(
       "SELECT project_id, COUNT(*) AS failed FROM deliveries WHERE status = 'failed' GROUP BY project_id",
     )
-    .all() as Array<{ project_id: string; failed: number | bigint }>;
+    .all()) as Array<{ project_id: string; failed: number | bigint }>;
   const groupsByProject = new Map(groupStats.map((row) => [row.project_id, row]));
   const failedByProject = new Map(failedStats.map((row) => [row.project_id, row]));
 
-  const totalsRow = db
+  const totalsRow = (await db
     .prepare(
       `SELECT COUNT(*) AS groups, COALESCE(SUM(count), 0) AS occurrences FROM groups${filter ? ' WHERE project_id = ?' : ''}`,
     )
-    .get(...bindProject) as { groups: number | bigint; occurrences: number | bigint };
-  const deliveryTotals = db
+    .get(...bindProject)) as { groups: number | bigint; occurrences: number | bigint };
+  const deliveryTotals = (await db
     .prepare(
       `SELECT status, COUNT(*) AS c FROM deliveries WHERE status IN ('pending','failed')${filter ? ' AND project_id = ?' : ''} GROUP BY status`,
     )
-    .all(...bindProject) as Array<{ status: string; c: number | bigint }>;
+    .all(...bindProject)) as Array<{ status: string; c: number | bigint }>;
   const pendingTotal = deliveryTotals.find((row) => row.status === 'pending');
   const failedTotal = deliveryTotals.find((row) => row.status === 'failed');
 
@@ -179,16 +177,16 @@ export function getOverview(projectId?: string): Overview {
      FROM groups g${filter ? ' WHERE g.project_id = ?' : ''}
      ORDER BY g.last_seen DESC, g.id DESC LIMIT ${GROUPS_LIMIT}`;
   const groups = (
-    filter
-      ? (db.prepare(groupsSql).all(...bindProject) as GroupRowRaw[])
-      : (db.prepare(groupsSql).all() as GroupRowRaw[])
+    (await (filter
+      ? db.prepare(groupsSql).all(...bindProject)
+      : db.prepare(groupsSql).all())) as GroupRowRaw[]
   ).map(mapGroup);
 
   const deliveriesSql = `${DELIVERY_SELECT}${filter ? ' WHERE project_id = ?' : ''} ORDER BY id DESC LIMIT ${DELIVERIES_LIMIT}`;
   const deliveries = (
-    filter
-      ? (db.prepare(deliveriesSql).all(...bindProject) as DeliveryRowRaw[])
-      : (db.prepare(deliveriesSql).all() as DeliveryRowRaw[])
+    (await (filter
+      ? db.prepare(deliveriesSql).all(...bindProject)
+      : db.prepare(deliveriesSql).all())) as DeliveryRowRaw[]
   ).map(mapDelivery);
 
   return {
@@ -211,28 +209,30 @@ export function getOverview(projectId?: string): Overview {
       pending: pendingTotal === undefined ? 0 : num(pendingTotal.c),
       failed: failedTotal === undefined ? 0 : num(failedTotal.c),
     },
-    worker: { lastHeartbeat: readHeartbeat(db) },
+    worker: { lastHeartbeat: await readHeartbeat(db) },
   };
 }
 
 /** One group with its latest 50 occurrences and 50 deliveries, or null. */
-export function getGroup(id: number): GroupDetail | null {
-  const db: DatabaseSync = getDb();
-  const raw = db.prepare('SELECT * FROM groups WHERE id = ?').get(id) as GroupRowRaw | undefined;
+export async function getGroup(id: number): Promise<GroupDetail | null> {
+  const db = await getDb();
+  const raw = (await db.prepare('SELECT * FROM groups WHERE id = ?').get(id)) as
+    | GroupRowRaw
+    | undefined;
   if (raw === undefined) return null;
   const group = mapGroup(raw);
-  const latestDelivery = db
+  const latestDelivery = (await db
     .prepare('SELECT status FROM deliveries WHERE group_id = ? ORDER BY id DESC LIMIT 1')
-    .get(id) as { status: string } | undefined;
+    .get(id)) as { status: string } | undefined;
   group.deliveryStatus = latestDelivery === undefined ? 'none' : latestDelivery.status;
 
   const occurrences = (
-    db
+    (await db
       .prepare(
         `SELECT id, received_at, stack, url, metadata FROM occurrences
          WHERE group_id = ? ORDER BY received_at DESC, id DESC LIMIT ${OCCURRENCES_LIMIT}`,
       )
-      .all(id) as Array<{
+      .all(id)) as Array<{
       id: number | bigint;
       received_at: number | bigint;
       stack: string | null;
@@ -248,9 +248,9 @@ export function getGroup(id: number): GroupDetail | null {
   }));
 
   const deliveries = (
-    db
+    (await db
       .prepare(`${DELIVERY_SELECT} WHERE group_id = ? ORDER BY id DESC LIMIT ${DELIVERIES_LIMIT}`)
-      .all(id) as DeliveryRowRaw[]
+      .all(id)) as DeliveryRowRaw[]
   ).map(mapDelivery);
 
   return { group, occurrences, deliveries };

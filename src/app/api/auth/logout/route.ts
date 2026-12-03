@@ -1,7 +1,7 @@
 import { cookies } from 'next/headers';
 
 import { getDb } from '@/server/db';
-import { getConfig } from '@/server/config';
+import { loadConfig } from '@/server/config';
 import {
   destroySession,
   getSession,
@@ -20,14 +20,14 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: Request): Promise<Response> {
-  const config = getConfig();
+  const config = await loadConfig();
   if (!originAllowed(req, config)) return jsonError(403, 'cross-origin form submission rejected');
 
-  const db = getDb();
+  const db = await getDb();
   const session = await getSession();
   if (session !== null) {
     const raw = (await cookies()).get(SESSION_COOKIE_NAME)?.value;
-    destroySession(db, config, raw);
+    await destroySession(db, config, raw);
   }
 
   const response = formRedirect(config, '/login');

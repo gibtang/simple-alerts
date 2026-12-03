@@ -1,11 +1,11 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
 
-import { openDb } from './db';
+import { openLocalDb } from './db-local';
 import { hashPassword } from './auth';
 import type { Config } from './config';
+import type { Db } from './db';
 
 /**
  * Shared helpers for permanent behavioral tests: temporary databases and a
@@ -55,19 +55,19 @@ export function makeTestConfig(overrides?: {
 }
 
 export interface TestDb {
-  db: DatabaseSync;
+  db: Db;
   dir: string;
   cleanup: () => void;
 }
 
 export function createTestDb(): TestDb {
   const dir = mkdtempSync(join(tmpdir(), 'simple-alerts-test-'));
-  const db = openDb(join(dir, 'alerts.db'));
+  const db = openLocalDb(join(dir, 'alerts.db'));
   return {
     db,
     dir,
     cleanup: () => {
-      db.close();
+      db.close?.();
       rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -79,7 +79,7 @@ export interface FetchCall {
 }
 
 export function scriptFetch(
-  handler: (url: string, init: RequestInit) => Response,
+  handler: (url: string, init: RequestInit) => Response | Promise<Response>,
 ): { fetch: typeof fetch; calls: FetchCall[] } {
   const calls: FetchCall[] = [];
   const fetchImpl: typeof fetch = (input: URL | RequestInfo, init?: RequestInit) => {

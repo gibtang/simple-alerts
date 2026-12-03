@@ -1,5 +1,5 @@
 import { getDb } from '@/server/db';
-import { getConfig } from '@/server/config';
+import { loadConfig } from '@/server/config';
 import { enqueueTestDelivery } from '@/server/queue';
 import { getSession, originAllowed } from '@/server/auth';
 import { formRedirect, jsonError } from '@/server/http';
@@ -17,7 +17,7 @@ export async function POST(
   req: Request,
   context: { params: Promise<{ id: string }> },
 ): Promise<Response> {
-  const config = getConfig();
+  const config = await loadConfig();
   if (!originAllowed(req, config)) return jsonError(403, 'cross-origin form submission rejected');
   if ((await getSession()) === null) return jsonError(401, 'authentication required');
 
@@ -25,6 +25,6 @@ export async function POST(
   const project = config.projects.find((candidate) => candidate.id === id);
   if (project === undefined) return jsonError(404, 'unknown project');
 
-  enqueueTestDelivery(getDb(), config, project.id, Date.now());
+  await enqueueTestDelivery(await getDb(), config, project.id, Date.now());
   return formRedirect(config, `/?project=${encodeURIComponent(project.id)}&notice=test`);
 }

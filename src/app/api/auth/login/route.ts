@@ -1,5 +1,5 @@
 import { getDb } from '@/server/db';
-import { getConfig } from '@/server/config';
+import { loadConfig } from '@/server/config';
 import {
   authenticateLogin,
   createSession,
@@ -33,7 +33,7 @@ function parseFormFields(bodyText: string): { username: string; password: string
 }
 
 export async function POST(req: Request): Promise<Response> {
-  const config = getConfig();
+  const config = await loadConfig();
   if (!originAllowed(req, config)) return jsonError(403, 'cross-origin form submission rejected');
 
   const contentType = (req.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase();
@@ -59,14 +59,14 @@ export async function POST(req: Request): Promise<Response> {
   const credentials =
     fields === null ? { username: '', password: '' } : { username: fields.username, password: fields.password };
 
-  const db = getDb();
+  const db = await getDb();
   const now = Date.now();
-  const result = authenticateLogin(db, config, credentials, now);
+  const result = await authenticateLogin(db, config, credentials, now);
 
   if (result === 'rate') return formRedirect(config, '/login?error=rate');
   if (result === 'invalid') return formRedirect(config, '/login?error=invalid');
 
-  const session = createSession(db, config, config.auth.username, now);
+  const session = await createSession(db, config, config.auth.username, now);
   const response = formRedirect(config, '/');
   response.cookies.set({
     name: SESSION_COOKIE_NAME,

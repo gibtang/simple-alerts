@@ -1,9 +1,7 @@
 import { pathToFileURL } from 'node:url';
 
-import type { DatabaseSync } from 'node:sqlite';
-
-import { openDb } from './db';
-import { getConfig, type Config } from './config';
+import { openLocalDb } from './db-local';
+import { loadConfig, type Config } from './config';
 import {
   beat,
   markMaintenance,
@@ -36,18 +34,18 @@ export interface WorkerTickResult {
 export async function runWorkerTick(deps: WorkerDeps): Promise<WorkerTickResult> {
   const now = deps.now ?? Date.now;
   const at = now();
-  recoverStaleLeases(deps.db, at);
+  await recoverStaleLeases(deps.db, at);
   let processed = 0;
   try {
     processed = await processDueDeliveries(deps);
   } finally {
-    beat(deps.db, now());
+    await beat(deps.db, now());
   }
   const maintenance =
-    readLastMaintenance(deps.db) + MAINTENANCE_INTERVAL_MS <= now();
+    (await readLastMaintenance(deps.db)) + MAINTENANCE_INTERVAL_MS <= now();
   if (maintenance) {
-    runMaintenance(deps.db, deps.config, now());
-    markMaintenance(deps.db, now());
+    await runMaintenance(deps.db, deps.config, now());
+    await markMaintenance(deps.db, now());
   }
   return { processed, maintenance };
 }
@@ -93,8 +91,8 @@ export async function runWorker(deps: Omit<WorkerDeps, 'now'>): Promise<void> {
 }
 
 export async function main(): Promise<void> {
-  const config: Config = getConfig();
-  const db: DatabaseSync = openDb(config.server.databasePath);
+  const config: Config = await loadConfig();
+  const db = openLocalDb(config.server.databasePath);
   console.log(`[worker] started; database ${config.server.databasePath}`);
   await runWorker({ db, config });
   console.log('[worker] stopped');

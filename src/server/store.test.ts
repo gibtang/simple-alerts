@@ -6,7 +6,7 @@ import { test } from 'node:test';
 
 import { getConfig } from './config';
 import { ingestReport } from './ingest';
-import { openDb } from './db';
+import { openLocalDb } from './db-local';
 import { beat } from './queue';
 import { getGroup, getOverview } from './store';
 
@@ -45,15 +45,15 @@ function writeTempConfig(databasePath: string): { path: string; cleanup: () => v
   return { path: yamlPath, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-test('getOverview includes configured projects with zero errors and caps lists', () => {
+test('getOverview includes configured projects with zero errors and caps lists', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'simple-alerts-store-db-'));
   const dbPath = join(dir, 'alerts.db');
   const tempConfig = writeTempConfig(dbPath);
   process.env.ALERTS_CONFIG = tempConfig.path;
   try {
-    const db = openDb(dbPath);
+    const db = openLocalDb(dbPath);
     const config = getConfig();
-    const ingested = ingestReport(
+    const ingested = await ingestReport(
       db,
       config,
       config.projects[0]!,
@@ -79,9 +79,9 @@ test('getOverview includes configured projects with zero errors and caps lists',
         "INSERT INTO deliveries (group_id, project_id, project_name, kind, text, status, attempts, failures, count, created_at, next_attempt_at) VALUES (NULL, 'demo', 'Demo', 'test', 't', 'failed', 1, 1, 0, ?, NULL)",
       ).run(1_000_000 + i);
     }
-    beat(db, 1_100_000);
+    await beat(db, 1_100_000);
 
-    const overview = getOverview();
+    const overview = await getOverview();
     assert.deepEqual(overview.projects.map((project) => project.id), ['demo', 'empty']);
     const empty = overview.projects.find((project) => project.id === 'empty');
     assert.deepEqual(empty, { id: 'empty', name: 'Empty', groups: 0, occurrences: 0, failed: 0 });
@@ -105,7 +105,7 @@ test('getOverview includes configured projects with zero errors and caps lists',
     assert.equal(top.source, 'server');
 
     // Project filter narrows lists AND totals; unknown filters degrade to all.
-    const filtered = getOverview('empty');
+    const filtered = await getOverview('empty');
     assert.equal(filtered.groups.length, 0);
     assert.equal(filtered.deliveries.length, 0);
     assert.equal(filtered.projects.length, 2);
@@ -113,11 +113,11 @@ test('getOverview includes configured projects with zero errors and caps lists',
     assert.equal(filtered.totals.pending, 0);
     assert.equal(filtered.totals.failed, 0);
 
-    const all = getOverview('not-a-configured-project');
+    const all = await getOverview('not-a-configured-project');
     assert.equal(all.groups.length, 100);
     assert.equal(all.totals.groups, 102, 'unknown filter falls back to the global view');
 
-    const detail = getGroup(ingested.groupId);
+    const detail = await getGroup(ingested.groupId);
     assert.notEqual(detail, null);
     assert.equal(detail?.group.id, ingested.groupId);
     assert.equal(detail?.occurrences.length, 1);
@@ -127,7 +127,7 @@ test('getOverview includes configured projects with zero errors and caps lists',
     assert.equal(metadata.detail, 'kept');
     assert.equal(detail?.deliveries.length, 1);
     assert.equal(detail?.deliveries[0]?.status, 'pending');
-    assert.equal(getGroup(999_999_999), null);
+    assert.equal(await getGroup(999_999_999), null);
   } finally {
     delete process.env.ALERTS_CONFIG;
     tempConfig.cleanup();
