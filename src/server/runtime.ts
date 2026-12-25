@@ -1,32 +1,28 @@
-import { getCloudflareContext } from '@opennextjs/cloudflare';
-
 /**
- * Runtime detection. On Workers (OpenNext), getCloudflareContext returns the
- * isolate bindings; everywhere else (next dev/start, node scripts, tests)
- * it throws and we run on the local node:sqlite path.
+ * Runtime detection. The Hono worker entry (worker/hono.ts) registers the
+ * isolate bindings via setWorkersEnv() before dispatching a request; worker
+ * code paths then resolve env bindings directly. Everywhere else (next
+ * dev/start, node scripts, tests) setWorkersEnv() has not run and we use the
+ * local node:sqlite path.
  */
 
 let overrideEnv: Record<string, unknown> | null = null;
 
 /**
- * Standalone worker entry points (outside OpenNext) register their bindings
- * here; getCloudflareContext is unavailable there.
+ * Standalone worker entry points register their bindings here; the Hono
+ * entry calls this once per request with the Worker env object.
  */
 export function setWorkersEnv(env: Record<string, unknown>): void {
   overrideEnv = env;
 }
 
 export function isWorkersRuntime(): boolean {
-  if (overrideEnv !== null) return true;
-  try {
-    void getCloudflareContext().env;
-    return true;
-  } catch {
-    return false;
-  }
+  return overrideEnv !== null;
 }
 
 export function getWorkersEnv(): Record<string, unknown> {
-  if (overrideEnv !== null) return overrideEnv;
-  return getCloudflareContext().env as unknown as Record<string, unknown>;
+  if (overrideEnv === null) {
+    throw new Error('Workers bindings are not initialized; setWorkersEnv() was not called');
+  }
+  return overrideEnv;
 }

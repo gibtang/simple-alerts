@@ -1,12 +1,15 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "simple-alerts",
-  "main": ".open-next/worker.js",
+  "main": ".hono-dist/worker.mjs",
   "compatibility_date": "2025-05-05",
   "compatibility_flags": ["nodejs_compat"],
   "assets": {
-    "directory": ".open-next/assets",
-    "binding": "ASSETS"
+    "directory": ".hono-dist/assets",
+    "binding": "ASSETS",
+    // Every request flows through the worker so the Next app's security
+    // headers and 404 document apply to asset responses too.
+    "run_worker_first": true
   },
   "observability": { "enabled": true },
   "d1_databases": [
