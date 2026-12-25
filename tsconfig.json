@@ -33,7 +33,10 @@
     "src/**/*.ts",
     "src/**/*.tsx",
     "infra/**/*.ts",
-    "open-next.config.ts",
+    "worker/**/*.ts",
+    "worker/**/*.tsx",
+    "tests/**/*.ts",
+    "vitest.config.ts",
     ".next/types/**/*.ts",
     ".next/dev/types/**/*.ts"
   ],
